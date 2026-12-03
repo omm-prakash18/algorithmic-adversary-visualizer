@@ -21,7 +21,9 @@ from rest_framework.views import APIView
 from .models import AdversaryAnalysis, CachedAdversaryResult
 from .serializers import AdversaryAttackRequestSerializer
 
-from visualizer.llm_factory import get_llm_chain
+import re
+
+from visualizer.llm_factory import chain_cache_key, get_llm_chain
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +31,16 @@ logger = logging.getLogger(__name__)
 _chains = {}
 
 def _get_cached_chain(api_key: str, app_type: str):
-    key = f"{api_key[:10]}_{app_type}"
+    key = chain_cache_key(api_key, app_type)
     if key not in _chains:
         _chains[key] = get_llm_chain(api_key, app_type)
     return _chains[key]
 
+
+
+# Word boundaries stop ordinary identifiers (``ecosystem(``, ``myexec(``)
+# from being reported as a system-exploit / injection attempt.
+INJECTION_RE = re.compile(r"\b(?:system|exec[lv]?p?e?|_?popen|fork)\s*\(|__asm")
 
 
 def get_client_ip(request) -> str:
@@ -124,6 +131,11 @@ class AdversaryAttackView(APIView):
 
             total_ms = (time.perf_counter() - total_start) * 1000
 
+            if not isinstance(result, dict):
+                # JsonOutputParser can return a list/str; .setdefault() on it
+                # raised AttributeError and masked the real problem.
+                raise ValueError(f"LLM returned {type(result).__name__}, expected an object")
+
             # Ensure all expected fields exist
             result.setdefault("adversary_feedback", "Analysis complete.")
             result.setdefault("edge_case_input", "[]")
@@ -137,8 +149,8 @@ class AdversaryAttackView(APIView):
             try:
                 CachedAdversaryResult.objects.update_or_create(
                     code_hash=code_hash,
+                    problem_type=problem_type,
                     defaults={
-                        "problem_type": problem_type,
                         "response_json": result,
                         "expires_at": timezone.now() + timedelta(hours=12),
                     },
@@ -219,10 +231,7 @@ class AdversaryAttackView(APIView):
                 )
 
         # Injection detection
-        injection = any(
-            dangerous in user_code
-            for dangerous in ["system(", "exec(", "popen(", "__asm", "fork("]
-        )
+        injection = bool(INJECTION_RE.search(user_code))
 
         if not feedback_parts:
             feedback_parts.append(
@@ -251,7 +260,7 @@ class AdversaryAttackView(APIView):
 
 
         self._track_analysis(
-            code_hash, user_code[:500], "General DSA", "heuristic",
+            code_hash, user_code, problem_type, "heuristic",
             result, total_ms, client_ip
         )
 

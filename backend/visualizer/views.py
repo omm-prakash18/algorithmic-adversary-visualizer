@@ -23,7 +23,7 @@ from .models import CachedVisualization, VisualizationRequest, KnowledgeDocument
 from .rag_engine import get_rag_engine
 from .serializers import CodeToStepsRequestSerializer, DiagnosticsResponseSerializer
 
-from .llm_factory import get_llm_chain
+from .llm_factory import chain_cache_key, get_llm_chain
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +31,38 @@ logger = logging.getLogger(__name__)
 _chains = {}
 
 def _get_cached_chain(api_key: str, app_type: str):
-    key = f"{api_key[:10]}_{app_type}"
+    key = chain_cache_key(api_key, app_type)
     if key not in _chains:
         _chains[key] = get_llm_chain(api_key, app_type)
     return _chains[key]
+
+
+_RETURN_RE = re.compile(r"\breturn\s+-?\d+\s*;")
+_INIT_LIST_RE = re.compile(r"\{\s*(-?\d+(?:\s*,\s*-?\d+)+)\s*,?\s*\}")
+_INT_RE = re.compile(r"(?<![\w.])-?\d+(?![\w.])")
+
+
+def extract_test_data(user_code: str, limit: int = 10) -> list[int]:
+    """Pick the input values the user's program actually works on.
+
+    Previously the fallback ran ``re.findall(r"\\d+", code)`` over the whole
+    file, so ``return 0;`` became an extra node, digits inside identifiers
+    (``arr2``, ``int32_t``) became values and negative numbers lost their
+    sign. Now we prefer the first integer initializer list
+    (``std::vector<int> v = {10, 5, 15};`` / ``int a[] = {...}``) and
+    otherwise fall back to standalone integer literals, ignoring
+    ``return N;`` statements.
+    """
+    m = _INIT_LIST_RE.search(user_code)
+    if m:
+        nums = [int(n) for n in re.findall(r"-?\d+", m.group(1))]
+    else:
+        stripped = _RETURN_RE.sub(" ", user_code)
+        # Drop #include/#define lines and comments, which hold no input data.
+        stripped = re.sub(r"^\s*#.*$", " ", stripped, flags=re.MULTILINE)
+        stripped = re.sub(r"//.*?$|/\*.*?\*/", " ", stripped, flags=re.MULTILINE | re.DOTALL)
+        nums = [int(n) for n in _INT_RE.findall(stripped)]
+    return nums[:limit] if nums else [10, 5, 15, 3, 7]
 
 
 
@@ -135,6 +163,10 @@ class CodeToStepsView(APIView):
             result = chain.invoke({"context": context, "code": user_code})
 
             steps = result.get("steps", result) if isinstance(result, dict) else result
+            if not isinstance(steps, list) or not steps:
+                # A malformed LLM reply used to be cached for 24h and sent to
+                # the client as-is, which then rendered nothing.
+                raise ValueError("LLM returned no usable 'steps' list")
             llm_ms = (time.perf_counter() - llm_start) * 1000
             total_ms = (time.perf_counter() - total_start) * 1000
 
@@ -191,8 +223,7 @@ class CodeToStepsView(APIView):
         Intelligent local fallback that extracts numbers from code
         and simulates a BST insertion for visualization.
         """
-        nums = [int(n) for n in re.findall(r"\d+", user_code)]
-        test_data = nums[:10] if nums else [10, 5, 15, 3, 7]
+        test_data = extract_test_data(user_code)
 
         steps = []
         node_counter = 0

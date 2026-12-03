@@ -263,6 +263,13 @@ if not DEBUG:
     SECURE_BROWSER_XSS_FILTER = True
     SECURE_CONTENT_TYPE_NOSNIFF = True
     X_FRAME_OPTIONS = 'DENY'
+
+# HTTPS-only settings are opt-in. Previously they were enabled whenever
+# DEBUG was False (the default), so a plain `python manage.py runserver`
+# 301-redirected every API call to https:// and the frontend showed
+# "Neural Uplink Offline". Enable them explicitly behind a TLS proxy.
+SECURE_SSL = os.getenv('SECURE_SSL', 'False') == 'True'
+if SECURE_SSL:
     CSRF_COOKIE_SECURE = True
     SESSION_COOKIE_SECURE = True
     SECURE_SSL_REDIRECT = True
