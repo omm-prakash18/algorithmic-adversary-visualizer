@@ -1,266 +1,394 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Check, Copy, Keyboard, RefreshCw, Terminal, Trash2, Wifi, WifiOff, X, Zap } from 'lucide-react';
 import CodeEditor from './components/CodeEditor';
 import AlgorithmVisualizer from './components/AlgorithmVisualizer';
-import AdversaryPanel from './components/AdversaryPanel';
+import AdversaryPanel, { AdversaryResult } from './components/AdversaryPanel';
 import { CyberArtifact } from './components/CyberArtifact';
-import api from './api';
-import { Terminal, Activity, ShieldCheck, Zap, Command, LayoutGrid, BarChart3, GripVertical, GripHorizontal } from 'lucide-react';
-import { motion } from 'framer-motion';
 import ErrorBoundary from './components/ErrorBoundary';
-import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
+import api, { describeError } from './api';
+import { Step, readInitializerValues, replaceInitializerValues } from './lib/graph';
+import { DEFAULT_CODE } from './lib/presets';
+import { isTypingTarget } from './lib/keys';
 
-const DEFAULT_CODE = `#include <iostream>
-#include <vector>
+type Status = 'checking' | 'online' | 'offline';
+type RunState = 'idle' | 'success' | 'warning' | 'error';
 
-struct Node {
-    int val;
-    Node *left, *right;
-    Node(int v) : val(v), left(NULL), right(NULL) {}
-};
-
-// Neural Insertion Logic
-Node* insert(Node* root, int val) {
-    if (!root) return new Node(val);
-    if (val < root->val) root->left = insert(root->left, val);
-    else root->right = insert(root->right, val);
-    return root;
+interface Console {
+  state: RunState;
+  label: string;
+  text: string;
+  meta?: string;
 }
 
-int main() {
-    std::vector<int> inputs = {10, 5, 15, 3, 7};
-    Node* root = NULL;
-    for (int x : inputs) {
-        root = insert(root, x);
-    }
-    std::cout << "BST SYNCHRONIZATION COMPLETE." << std::endl;
-    return 0;
-}`;
+const CODE_STORAGE_KEY = 'aav:code';
 
-const CustomResizeHandle = ({ direction = 'vertical' }: { direction?: 'vertical' | 'horizontal' }) => (
-  <PanelResizeHandle className={`group relative flex items-center justify-center bg-transparent transition-colors hover:bg-blue-500/10 ${direction === 'horizontal' ? 'w-full h-2' : 'h-full w-2'}`}>
-    <div className={`bg-white/5 rounded-full flex items-center justify-center transition-all group-hover:bg-blue-500/20 ${direction === 'horizontal' ? 'w-16 h-1' : 'h-16 w-1'}`}>
-      {direction === 'horizontal' ? <GripHorizontal size={8} className="text-slate-600 group-hover:text-blue-400" /> : <GripVertical size={8} className="text-slate-600 group-hover:text-blue-400" />}
-    </div>
+function loadCode(): string {
+  try {
+    return localStorage.getItem(CODE_STORAGE_KEY) || DEFAULT_CODE;
+  } catch {
+    return DEFAULT_CODE;
+  }
+}
+
+function useMediaQuery(query: string) {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const on = () => setMatches(mq.matches);
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, [query]);
+  return matches;
+}
+
+const ResizeHandle = ({ direction }: { direction: 'vertical' | 'horizontal' }) => (
+  <PanelResizeHandle
+    className={`group relative flex items-center justify-center outline-none ${direction === 'horizontal' ? 'h-3 w-full' : 'h-full w-3'}`}
+  >
+    <div
+      className={`rounded-full bg-white/10 transition-colors group-hover:bg-blue-400/70 group-data-[resize-handle-active]:bg-blue-400 group-focus-visible:bg-blue-400 ${
+        direction === 'horizontal' ? 'h-1 w-12' : 'h-12 w-1'
+      }`}
+    />
   </PanelResizeHandle>
 );
 
-function App() {
-  const [code, setCode] = useState(DEFAULT_CODE);
-  const [steps, setSteps] = useState([]);
-  const [feedback, setFeedback] = useState('');
-  const [edgeCase, setEdgeCase] = useState('');
-  const [injectionDetected, setInjectionDetected] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
-  const [stdout, setStdout] = useState('');
-  const [isInitializing, setIsInitializing] = useState(true);
-  const [systemStatus, setSystemStatus] = useState('OFFLINE');
+const SHORTCUTS: [string[], string][] = [
+  [['Ctrl', 'Enter'], 'Run & visualize'],
+  [['Ctrl', 'Shift', 'Enter'], 'Adversary scan'],
+  [['Space'], 'Play / pause'],
+  [['←', '→'], 'Step back / forward'],
+  [['Home', 'End'], 'First / last step'],
+  [['+', '−'], 'Faster / slower'],
+  [['Tab'], 'Indent (in editor)'],
+  [['?'], 'Show this help'],
+  [['Esc'], 'Close dialogs'],
+];
 
-  useEffect(() => {
-    const initSystem = async () => {
-      try {
-        await api.get('');
-        setSystemStatus('STABLE');
-      } catch (err) {
-        setSystemStatus('SIGNAL_LOSS');
-      } finally {
-        setTimeout(() => setIsInitializing(false), 1500);
-      }
-    };
-    initSystem();
+const CONSOLE_STYLES: Record<RunState, string> = {
+  idle: 'border-white/15 text-slate-300',
+  success: 'border-emerald-400/50 bg-emerald-500/10 text-emerald-200',
+  warning: 'border-amber-400/50 bg-amber-500/10 text-amber-200',
+  error: 'border-red-400/50 bg-red-500/10 text-red-200',
+};
+
+function App() {
+  const [code, setCodeState] = useState(loadCode);
+  const [steps, setSteps] = useState<Step[]>([]);
+  const [vizSource, setVizSource] = useState<string | null>(null);
+  const [vizWarning, setVizWarning] = useState<string | null>(null);
+  const [adversary, setAdversary] = useState<AdversaryResult | null>(null);
+  const [adversaryError, setAdversaryError] = useState<string | null>(null);
+  const [isRunning, setIsRunning] = useState(false);
+  const [isScanning, setIsScanning] = useState(false);
+  const [consoleOut, setConsoleOut] = useState<Console>({ state: 'idle', label: 'Idle', text: '' });
+  const [status, setStatus] = useState<Status>('checking');
+  const [showHelp, setShowHelp] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const isWide = useMediaQuery('(min-width: 1024px)');
+
+  const setCode = useCallback((c: string) => {
+    setCodeState(c);
+    try {
+      localStorage.setItem(CODE_STORAGE_KEY, c);
+    } catch {
+      /* storage unavailable */
+    }
   }, []);
 
-
-  const handleExecute = async () => {
-    setIsLoading(true);
-    setStdout('KINETIC LINK ESTABLISHED. EXECUTING...');
+  const checkBackend = useCallback(async () => {
+    setStatus('checking');
     try {
-      const execRes = await api.post('sandbox/execute/', { user_code: code });
-      let output = execRes.data.status === 'success' || execRes.data.status === 'mock_success' 
-        ? execRes.data.stdout 
-        : `SIGNAL LOSS: ${execRes.data.stderr || execRes.data.error}`;
-      setStdout(output);
-
-      const visualRes = await api.post('visualize/generate-steps/', { user_code: code });
-      setSteps(visualRes.data.steps || []);
-    } catch (err: any) {
-      setStdout(`CRITICAL FAILURE: ${err.message}`);
-    } finally {
-      setIsLoading(false);
+      await api.get('health/', { timeout: 5000 });
+      setStatus('online');
+    } catch {
+      setStatus('offline');
     }
-  };
+  }, []);
 
-  const handleAttack = async () => {
-    setIsLoading(true);
+  useEffect(() => {
+    checkBackend();
+  }, [checkBackend]);
+
+  const handleExecute = useCallback(async (source = code) => {
+    if (isRunning || isScanning) return;
+    setIsRunning(true);
+    setConsoleOut({ state: 'idle', label: 'Running', text: 'Compiling and running…' });
+    try {
+      // Run the program and build the visual trace in parallel.
+      const [execRes, vizRes] = await Promise.allSettled([
+        api.post('sandbox/execute/', { user_code: source }),
+        api.post('visualize/generate-steps/', { user_code: source }),
+      ]);
+
+      if (execRes.status === 'fulfilled') {
+        const d = execRes.value.data;
+        const ok = d.status === 'success' || d.status === 'mock_success';
+        const meta = [
+          typeof d.execution_time_ms === 'number' ? `${Math.round(d.execution_time_ms)} ms` : null,
+          d.memory_used_kb ? `${d.memory_used_kb} KB` : null,
+          typeof d.return_code === 'number' ? `exit ${d.return_code}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const label =
+          d.status === 'mock_success' ? 'Simulated (no g++ on server)' : String(d.status).replace(/_/g, ' ');
+        const body = ok
+          ? d.stdout || '(no output)'
+          : [d.error, ...(d.violations || []), d.stderr].filter(Boolean).join('\n');
+        setConsoleOut({ state: d.status === 'success' ? 'success' : ok ? 'warning' : 'error', label, text: body, meta });
+        setStatus('online');
+      } else {
+        setConsoleOut({ state: 'error', label: 'Request failed', text: describeError(execRes.reason) });
+      }
+
+      if (vizRes.status === 'fulfilled') {
+        const d = vizRes.value.data;
+        setSteps(Array.isArray(d.steps) ? d.steps : []);
+        setVizSource(d.source ?? null);
+        setVizWarning(d.warning ?? null);
+      } else {
+        setSteps([]);
+        setVizSource(null);
+        setVizWarning(null);
+        if (execRes.status === 'fulfilled') {
+          setConsoleOut((c) => ({ ...c, state: 'warning', text: `${c.text}\n\nVisualizer: ${describeError(vizRes.reason)}` }));
+        }
+      }
+      if (execRes.status === 'rejected' && vizRes.status === 'rejected') setStatus('offline');
+    } finally {
+      setIsRunning(false);
+    }
+  }, [code, isRunning, isScanning]);
+
+  const handleAttack = useCallback(async () => {
+    if (isRunning || isScanning) return;
+    setIsScanning(true);
+    setAdversaryError(null);
     try {
       const res = await api.post('adversary/attack/', { problem_type: 'BST', user_code: code });
-      setFeedback(res.data.adversary_feedback);
-      setEdgeCase(res.data.edge_case_input);
-      setInjectionDetected(res.data.injection_attempt_detected);
-    } catch (err: any) {
-      setFeedback('THE ADVERSARY IS SHROUDED.');
+      setAdversary(res.data);
+      setStatus('online');
+    } catch (err) {
+      setAdversary(null);
+      setAdversaryError(describeError(err));
     } finally {
-      setIsLoading(false);
+      setIsScanning(false);
+    }
+  }, [code, isRunning, isScanning]);
+
+  const useEdgeCase = useCallback(
+    (values: number[]) => {
+      const next = replaceInitializerValues(code, values);
+      setCode(next);
+      handleExecute(next);
+    },
+    [code, setCode, handleExecute],
+  );
+
+  // App-wide shortcuts.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (e.shiftKey) handleAttack();
+        else handleExecute();
+        return;
+      }
+      if (e.key === 'Escape') setShowHelp(false);
+      const isHelpKey = e.key === '?' || (e.shiftKey && (e.key === '/' || e.code === 'Slash'));
+      if (isHelpKey && !isTypingTarget(e.target)) {
+        e.preventDefault();
+        setShowHelp((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleAttack, handleExecute]);
+
+  const copyConsole = async () => {
+    try {
+      await navigator.clipboard.writeText(consoleOut.text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* ignore */
     }
   };
 
-  if (isInitializing) {
-    return (
-      <div className="h-screen w-screen bg-[#020617] flex flex-col items-center justify-center font-mono relative overflow-hidden">
-        <div className="absolute inset-0 bg-[radial-gradient(#3b82f6_1px,transparent_1px)] [background-size:40px_40px] opacity-10 animate-pulse" />
-        <motion.div 
-          initial={{ opacity: 0, scale: 0.95 }}
-          animate={{ opacity: 1, scale: 1 }}
-          className="z-10 text-center"
-        >
-          <div className="text-blue-500 text-5xl font-black mb-6 tracking-tighter drop-shadow-[0_0_15px_rgba(59,130,246,0.5)]">
-            ADVERSARY-SYS
-          </div>
-          <div className="w-80 h-1.5 bg-slate-900 border border-white/5 rounded-full overflow-hidden mx-auto shadow-inner text-white">
-            <motion.div 
-               animate={{ x: ['-100%', '100%'] }}
-               transition={{ repeat: Infinity, duration: 1.2, ease: 'easeInOut' }}
-               className="h-full w-full bg-gradient-to-r from-transparent via-blue-500 to-transparent"
-            />
-          </div>
-          <div className="text-slate-500 text-[10px] mt-6 uppercase tracking-[0.4em] font-bold">
-            Synchronizing Neural Matrix...
-          </div>
-        </motion.div>
+  const editor = (
+    <CodeEditor code={code} setCode={setCode} onExecute={() => handleExecute()} onAttack={handleAttack} isRunning={isRunning} isScanning={isScanning} />
+  );
+
+  const consolePanel = (
+    <section className="flex h-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#020617]/90" aria-label="Program output">
+      <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-4 py-2">
+        <div className="flex items-center gap-2">
+          <Terminal size={14} className="text-blue-300" />
+          <h2 className="text-xs font-bold uppercase tracking-[0.16em] text-slate-200">Output</h2>
+          <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold capitalize ${CONSOLE_STYLES[consoleOut.state]}`}>
+            {consoleOut.label}
+          </span>
+          {consoleOut.meta && <span className="hidden text-[11px] text-slate-400 sm:inline">{consoleOut.meta}</span>}
+        </div>
+        <div className="flex items-center gap-1">
+          <button type="button" onClick={copyConsole} disabled={!consoleOut.text} className="rounded-md p-1.5 text-slate-400 hover:bg-white/10 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-30" aria-label="Copy output" title="Copy output">
+            {copied ? <Check size={14} /> : <Copy size={14} />}
+          </button>
+          <button type="button" onClick={() => setConsoleOut({ state: 'idle', label: 'Idle', text: '' })} disabled={!consoleOut.text} className="rounded-md p-1.5 text-slate-400 hover:bg-white/10 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-30" aria-label="Clear output" title="Clear output">
+            <Trash2 size={14} />
+          </button>
+        </div>
       </div>
-    );
-  }
+      <pre className="flex-1 overflow-auto whitespace-pre-wrap p-4 font-mono text-[13px] leading-relaxed text-slate-200" aria-live="polite">
+        {consoleOut.text || <span className="text-slate-400">Program output appears here after you press Run.</span>}
+      </pre>
+    </section>
+  );
+
+  const visualizer = <AlgorithmVisualizer steps={steps} isLoading={isRunning} source={vizSource} warning={vizWarning} />;
+  const adversaryPanel = (
+    <AdversaryPanel
+      result={adversary}
+      error={adversaryError}
+      isScanning={isScanning}
+      onUseEdgeCase={useEdgeCase}
+      canUseEdgeCase={!!readInitializerValues(code) && !isRunning}
+    />
+  );
 
   return (
-    <div className="h-screen flex flex-col bg-[#070B14] text-slate-300 font-sans selection:bg-blue-500/30 overflow-hidden relative">
+    <div className="relative flex h-screen flex-col overflow-hidden bg-[#070B14] text-slate-200 selection:bg-blue-500/30">
       <div className="vignette-grid" />
 
-      {/* Cinematic Header */}
-      <header className="z-10 flex items-center justify-between px-10 py-5 bg-slate-900/20 backdrop-blur-2xl border-b border-white/5 shadow-[0_10px_40px_rgba(0,0,0,0.4)]">
-        <div className="flex items-center gap-6">
-          <motion.div 
-            whileHover={{ scale: 1.1, rotate: 90 }}
-            className="p-3 bg-blue-600 rounded-2xl glow-blue cursor-pointer"
-          >
-            <Zap size={24} className="text-white fill-white" />
-          </motion.div>
-          <div>
-            <h1 className="text-2xl font-black tracking-tight text-white flex items-center gap-3">
-              ADVERSARY <span className="bg-blue-600/20 text-blue-500 px-2 py-0.5 rounded-md text-[10px] font-mono border border-blue-500/20 uppercase tracking-widest">v4.0-CORE</span>
-            </h1>
-            <div className="flex items-center gap-2 mt-1">
-              <span className={`h-1.5 w-1.5 rounded-full animate-pulse shadow-[0_0_8px_currentColor] ${systemStatus === 'STABLE' ? 'bg-emerald-500 text-emerald-500' : 'bg-red-500 text-red-500'}`} />
-              <span className="text-[9px] text-slate-500 uppercase font-black tracking-[0.2em]">
-                {systemStatus === 'STABLE' ? 'Neural Trace Synchronized' : 'Neural Uplink Offline'}
-              </span>
-            </div>
+      {/* Header */}
+      <header className="z-10 flex items-center justify-between gap-3 border-b border-white/10 bg-slate-900/40 px-4 py-3 backdrop-blur-xl sm:px-6">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="rounded-xl bg-blue-600 p-2 glow-blue">
+            <Zap size={20} className="fill-white text-white" />
+          </div>
+          <div className="min-w-0">
+            <h1 className="truncate text-lg font-black tracking-tight text-white sm:text-xl">Algorithmic Adversary</h1>
+            <p className="hidden text-[11px] text-slate-400 sm:block">Write C++, watch it run step by step, then let the adversary try to break it.</p>
           </div>
         </div>
 
-        <div className="flex items-center gap-10">
-           <nav className="flex items-center gap-6">
-              {[
-                { icon: LayoutGrid, label: 'Visualizer' },
-                { icon: BarChart3, label: 'Analytics' },
-                { icon: ShieldCheck, label: 'Red-Team' }
-              ].map((item, i) => (
-                <button key={i} className="flex items-center gap-2 text-slate-400 hover:text-white transition-colors">
-                   <item.icon size={14} />
-                   <span className="text-[10px] font-bold uppercase tracking-widest">{item.label}</span>
-                </button>
-              ))}
-           </nav>
-           
-           <div className="h-12 w-[1px] bg-white/10" />
-           
-           <div className="flex items-center gap-4 text-white">
-              <div className="flex flex-col items-end">
-                 <span className="text-[8px] text-slate-500 uppercase font-black tracking-widest leading-none mb-1">System Load</span>
-                 <span className="text-[11px] text-blue-400 font-mono font-bold tracking-tighter uppercase font-mono">Optimal-8001</span>
-              </div>
-              <div className="w-16 h-16 opacity-90">
-                 <CyberArtifact />
-              </div>
-           </div>
+        <div className="flex items-center gap-2 sm:gap-3">
+          <button
+            type="button"
+            onClick={checkBackend}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+              status === 'online'
+                ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-200'
+                : status === 'offline'
+                  ? 'border-red-400/50 bg-red-500/10 text-red-200 hover:bg-red-500/20'
+                  : 'border-white/15 text-slate-300'
+            }`}
+            title={status === 'offline' ? 'Backend unreachable — click to retry' : 'Backend status (click to re-check)'}
+          >
+            {status === 'checking' ? <RefreshCw size={12} className="animate-spin" /> : status === 'online' ? <Wifi size={12} /> : <WifiOff size={12} />}
+            <span className="whitespace-nowrap">
+              {status === 'checking' ? 'Connecting' : status === 'online' ? 'Online' : 'Offline'}
+              <span className="hidden sm:inline"> · API</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowHelp(true)}
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/15 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts (?)"
+          >
+            <Keyboard size={13} /> <span className="hidden sm:inline">Shortcuts</span>
+          </button>
+          <div className="hidden h-10 w-10 opacity-90 md:block" aria-hidden>
+            <CyberArtifact />
+          </div>
         </div>
       </header>
 
-      {/* Main Container with Resizable Panels */}
-      <main className="z-10 flex-1 p-8 overflow-hidden">
-        <PanelGroup direction="horizontal" autoSaveId="workspace-layout-v1">
-          {/* Left Column: Command & Input */}
-          <Panel defaultSize={45} minSize={30}>
-            <PanelGroup direction="vertical">
-              <Panel defaultSize={70} minSize={20}>
-                <div className="h-full glass-panel rounded-[2rem] overflow-hidden relative group">
-                  <div className="absolute inset-0 bg-gradient-to-br from-blue-500/5 to-transparent pointer-events-none" />
-                  <CodeEditor code={code} setCode={setCode} onExecute={handleExecute} onAttack={handleAttack} isLoading={isLoading} />
-                </div>
-              </Panel>
-              
-              <CustomResizeHandle direction="horizontal" />
-              
-              <Panel defaultSize={30} minSize={15}>
-                <div className="h-full bg-[#020617]/90 backdrop-blur-2xl border border-white/5 rounded-[2rem] p-8 overflow-hidden relative shadow-inner group transition-all hover:border-blue-500/20">
-                  <div className="absolute top-0 right-10 w-32 h-1 bg-gradient-to-r from-transparent via-blue-500/20 to-transparent blur-sm" />
-                  <div className="flex items-center justify-between mb-5">
-                    <div className="flex items-center gap-3 text-slate-400 font-black text-[10px] uppercase tracking-[0.3em]">
-                      <Terminal size={14} className="text-blue-500" /> 
-                      <span>Kernel Stream</span>
-                    </div>
-                    <div className="px-3 py-1 bg-blue-600/10 rounded text-[9px] text-blue-500 font-mono tracking-tighter uppercase">ROOT@SYS-CORE</div>
-                  </div>
-                  <div className="h-full overflow-y-auto scrollbar-none pb-6">
-                    <pre className="text-sm font-mono text-blue-300/70 whitespace-pre-wrap leading-relaxed">
-                      {stdout || '> WAITING FOR KERNEL INITIATION SEQUENCE...'}
-                    </pre>
-                  </div>
-                </div>
-              </Panel>
-            </PanelGroup>
-          </Panel>
+      {status === 'offline' && (
+        <div role="alert" className="z-10 flex flex-wrap items-center justify-center gap-2 border-b border-red-400/30 bg-red-500/10 px-4 py-1.5 text-center text-[12px] text-red-100">
+          Can't reach the API at <code className="font-mono">{api.defaults.baseURL}</code>. Start it with
+          <code className="rounded bg-black/30 px-1.5 font-mono">python manage.py runserver</code>
+          <button type="button" onClick={checkBackend} className="rounded-md bg-red-500/30 px-2 py-0.5 font-semibold hover:bg-red-500/40">Retry</button>
+        </div>
+      )}
 
-          <CustomResizeHandle direction="vertical" />
-
-          {/* Right Column: Visual & Intel */}
-          <Panel defaultSize={55} minSize={30}>
-            <PanelGroup direction="vertical">
-              <Panel defaultSize={65} minSize={20}>
-                <div className="h-full bg-slate-900/60 backdrop-blur-2xl rounded-[2.5rem] border border-white/5 overflow-hidden shadow-2xl relative group">
-                   <div className="absolute -inset-[2px] bg-gradient-to-br from-indigo-500/10 via-transparent to-blue-500/10 rounded-[2.5rem] blur-xl opacity-0 group-hover:opacity-100 transition-opacity duration-700" />
-                   <AlgorithmVisualizer steps={steps} />
-                </div>
-              </Panel>
-              
-              <CustomResizeHandle direction="horizontal" />
-              
-              <Panel defaultSize={35} minSize={20}>
-                <div className="h-full relative">
-                   <AdversaryPanel feedback={feedback} edgeCase={edgeCase} injectionDetected={injectionDetected} isLoading={isLoading} />
-                </div>
-              </Panel>
-            </PanelGroup>
-          </Panel>
-        </PanelGroup>
+      {/* Workspace */}
+      <main className="z-10 min-h-0 flex-1 overflow-auto p-3 sm:p-4">
+        {isWide ? (
+          <PanelGroup direction="horizontal" autoSaveId="workspace-layout-v2" className="h-full">
+            <Panel defaultSize={42} minSize={25}>
+              <PanelGroup direction="vertical" autoSaveId="workspace-left-v2">
+                <Panel defaultSize={70} minSize={25}>{editor}</Panel>
+                <ResizeHandle direction="horizontal" />
+                <Panel defaultSize={30} minSize={12}>{consolePanel}</Panel>
+              </PanelGroup>
+            </Panel>
+            <ResizeHandle direction="vertical" />
+            <Panel defaultSize={58} minSize={30}>
+              <PanelGroup direction="vertical" autoSaveId="workspace-right-v2">
+                <Panel defaultSize={64} minSize={30}>{visualizer}</Panel>
+                <ResizeHandle direction="horizontal" />
+                <Panel defaultSize={36} minSize={15}>{adversaryPanel}</Panel>
+              </PanelGroup>
+            </Panel>
+          </PanelGroup>
+        ) : (
+          <div className="flex flex-col gap-3">
+            <div className="h-[60vh] min-h-[360px]">{editor}</div>
+            <div className="h-[70vh] min-h-[420px]">{visualizer}</div>
+            <div className="h-48">{consolePanel}</div>
+            <div className="min-h-[280px]">{adversaryPanel}</div>
+          </div>
+        )}
       </main>
 
-      {/* Futuristic Footer Bar */}
-      <footer className="z-10 px-10 py-3 bg-slate-950/95 backdrop-blur-3xl border-t border-white/5 flex items-center justify-between text-[10px] font-mono text-slate-500 uppercase tracking-[0.3em] font-bold">
-        <div className="flex items-center gap-12">
-          <div className="flex items-center gap-4">
-             <div className="w-2.5 h-2.5 bg-blue-500 rounded-full shadow-[0_0_12px_rgba(59,130,246,0.6)] animate-pulse" />
-             RAG-ENGINE: <span className="text-blue-400 font-black">CHROMA_PERSISTENT_v2</span>
-          </div>
-          <div className="flex items-center gap-4">
-             <div className="w-2.5 h-2.5 bg-indigo-500 rounded-full shadow-[0_0_12px_rgba(99,102,241,0.6)]" />
-             SANDBOX: <span className="text-indigo-400 font-black">LINUX_KERNEL_LLVM</span>
-          </div>
-        </div>
-        <div className="flex items-center gap-6">
-          <span className="text-blue-500/50">ENC-PROTOCOL: XTS-AES-GCM</span>
-          <span className="text-slate-800">|</span>
-          <span className="text-slate-400 font-black tracking-normal italic uppercase">SYSTEM_ID: {Math.random().toString(36).substring(7).toUpperCase()}</span>
-        </div>
-      </footer>
+      {/* Shortcuts dialog */}
+      <AnimatePresence>
+        {showHelp && (
+          <motion.div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setShowHelp(false)}
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="shortcuts-title"
+              initial={{ scale: 0.96, y: 8 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.96, y: 8 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-2xl border border-white/15 bg-slate-900 p-5 shadow-2xl"
+            >
+              <div className="mb-4 flex items-center justify-between">
+                <h2 id="shortcuts-title" className="text-sm font-bold text-white">Keyboard shortcuts</h2>
+                <button type="button" autoFocus onClick={() => setShowHelp(false)} className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400" aria-label="Close">
+                  <X size={16} />
+                </button>
+              </div>
+              <dl className="space-y-2">
+                {SHORTCUTS.map(([keys, label]) => (
+                  <div key={label} className="flex items-center justify-between gap-4 text-[13px]">
+                    <dt className="text-slate-300">{label}</dt>
+                    <dd className="flex gap-1">
+                      {keys.map((k) => (
+                        <kbd key={k} className="kbd">{k}</kbd>
+                      ))}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

@@ -22,3 +22,9 @@ frontend/.eslintcache
 # OS files
 .DS_Store
 Thumbs.db
+
+# Runtime artifacts created by the backend
+backend/logs/
+backend/.chromadb/
+*.sqlite3-wal
+*.sqlite3-shm

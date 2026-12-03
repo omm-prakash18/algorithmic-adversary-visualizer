@@ -8,6 +8,17 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+
+def chain_cache_key(api_key: str, app_type: str) -> str:
+    """Key cached chains by a hash of the *full* API key.
+
+    The old key used only ``api_key[:10]`` — every modern OpenAI key starts
+    with ``sk-proj-``, so rotating to a new key kept reusing the chain built
+    with the old (possibly revoked) key until the process restarted.
+    """
+    import hashlib
+    return f"{hashlib.sha256(api_key.encode()).hexdigest()[:16]}_{app_type}"
+
 def get_llm_chain(api_key: str, app_type: str = "visualizer"):
     """
     Returns a LangChain pipeline for either visualizer or adversary.

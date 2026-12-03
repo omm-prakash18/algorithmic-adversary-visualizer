@@ -1,13 +1,11 @@
 import React from 'react'
 import ReactDom from 'react-dom/client'
 import App from './App'
-import ErrorBoundary from './components/ErrorBoundary'
 import './index.css'
 
+// App's default export already wraps itself in an ErrorBoundary.
 ReactDom.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
+    <App />
   </React.StrictMode>,
 )
